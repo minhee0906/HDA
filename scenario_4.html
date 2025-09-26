@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <title>서울시 UHI 시뮬레이션 (중구 - 최종 통합)</title>
+  <script src="https://unpkg.com/deck.gl@latest/dist.min.js"></script>
+  <style>
+    body { margin:0; padding:0; }
+    #map { width:100vw; height:100vh; }
+    .panel {
+      position: absolute; top: 10px; left: 10px;
+      background: rgba(255,255,255,0.95);
+      padding: 12px; border-radius: 6px;
+      font-family: sans-serif; font-size: 13px;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+      z-index: 9999; width: 420px;
+      max-height: 95vh; overflow-y: auto;
+    }
+    .dong-slider-group { border-bottom:1px solid #ccc; margin-bottom:8px; padding-bottom:8px; }
+    .dong-slider-group h4 { margin:4px 0; font-size:14px; color:#333; }
+    .slider-row { display: flex; align-items: center; margin: 4px 0; }
+    .slider-label { min-width: 70px; font-size: 12px; }
+    .slider-input { flex: 1; margin: 0 6px; }
+    .slider-value { width: 40px; text-align: right; font-weight: bold; color: #2a4d9b; font-size: 12px; }
+
+    .summary-panel {
+      position:absolute; top:10px; right:10px;
+      background:rgba(255,255,255,0.95);
+      padding:10px; border-radius:6px;
+      font-family:sans-serif; font-size:13px;
+      width:340px; box-shadow:0 2px 8px rgba(0,0,0,0.3);
+      max-height: 95vh; overflow-y: auto;
+    }
+
+    #summaryText { margin: 6px 0; font-weight:bold; font-size:12px; }
+
+    table { width:100%; border-collapse: collapse; font-size: 12px; margin-top:10px; }
+    th, td { border:1px solid #ccc; padding:4px; text-align:center; }
+    th { background:#f2f2f2; }
+
+    .uhi-bar {
+      position:absolute; bottom:20px; right:20px;
+      width:240px; background:#fff;
+      padding:8px; border-radius:6px;
+      font-family:sans-serif; font-size:13px;
+      box-shadow:0 2px 8px rgba(0,0,0,0.3);
+    }
+    .bar { width:100%; height:20px; background:#eee; border-radius:10px; overflow:hidden; margin-top:6px; }
+    #uhiFill { height:20px; width:0%; background:linear-gradient(90deg,#2a9d8f,#264653); color:#fff; font-size:12px; text-align:center; }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+  <div class="panel" id="dongPanel"></div>
+  <div class="summary-panel">
+    <h3>행정동별 기온 감소</h3>
+    <p id="summaryText">정책/자연요소 선택 현황</p>
+    <div id="dongImpactTable"></div>
+    <div style="margin-top:10px;">
+      <button onclick="resetSimulation()">초기화</button>
+      <button onclick="randomScenario()">랜덤 시나리오</button>
+    </div>
+  </div>
+  <div class="uhi-bar">
+    <label>중구 평균 예상 기온 감소</label>
+    <div class="bar"><div id="uhiFill"></div></div>
+  </div>
+
+  <script>
+    const INITIAL_VIEW_STATE={longitude:126.99,latitude:37.56,zoom:14,pitch:45,bearing:0};
+    let seoulDong=null,allBuildings=[],dongPolicies={},dongNature={},naturePoints={trees:[],parks:[],greens:[],protected:[]},dongImpacts={},dongMax={};
+
+    const policyColors={
+      roof:"#2ecc71", eco:"#1abc9c", coolroof:"#f1c40f", wall:"#9b59b6", coolpave:"#3498db"
+    };
+    const natureIcons={
+      trees:"data/icon/tree.png",parks:"data/icon/park.png",greens:"data/icon/sprout.png",protected:"data/icon/nature.png"
+    };
+
+    const deckgl=new deck.DeckGL({container:"map",initialViewState:INITIAL_VIEW_STATE,controller:true,layers:[]});
+
+    async function init(){
+      allBuildings=(await (await fetch("data/buildings_jung.geojson")).json()).features;
+      seoulDong=await (await fetch("data/서울_행정동_경계_2017.geojson")).json();
+      naturePoints.trees=(await (await fetch("data/trees_with_dong_weighted.geojson")).json()).features;
+      naturePoints.parks=(await (await fetch("data/parks_with_dong_weighted.geojson")).json()).features;
+      naturePoints.greens=(await (await fetch("data/greens_with_dong_weighted.geojson")).json()).features;
+      naturePoints.protected=(await (await fetch("data/protected_with_dong_weighted.geojson")).json()).features;
+      renderDongSliders(); attachEvents(); buildLayers(); updateSummary(); updateUHI();
+    }
+
+    function initDongState(dongCode){
+      if(!dongMax[dongCode]){
+        const dongBuildings=allBuildings.filter(f=>f.properties.adm_cd?.startsWith(dongCode));
+        const buildingCount=dongBuildings.length;
+        dongMax[dongCode]={
+          roof:buildingCount,eco:buildingCount,coolroof:buildingCount,wall:buildingCount,coolpave:buildingCount,
+          trees:naturePoints.trees.filter(f=>f.properties.adm_cd?.startsWith(dongCode)).length,
+          parks:naturePoints.parks.filter(f=>f.properties.adm_cd?.startsWith(dongCode)).length,
+          greens:naturePoints.greens.filter(f=>f.properties.adm_cd?.startsWith(dongCode)).length,
+          protected:naturePoints.protected.filter(f=>f.properties.adm_cd?.startsWith(dongCode)).length
+        };
+      }
+      if(!dongPolicies[dongCode]) dongPolicies[dongCode]={roof:new Set(),eco:new Set(),coolroof:new Set(),wall:new Set(),coolpave:new Set()};
+      if(!dongNature[dongCode]) dongNature[dongCode]={trees:0,parks:0,greens:0,protected:0};
+    }
+
+    function renderDongSliders(){
+      const panel=document.getElementById("dongPanel"); panel.innerHTML="";
+      seoulDong.features.filter(f=>f.properties.adm_nm.includes("중구")).forEach(f=>{
+        const dongCode=f.properties.adm_cd.substring(0,7),name=f.properties.adm_nm; initDongState(dongCode);
+        const max=dongMax[dongCode];
+        const container=document.createElement("div"); container.className="dong-slider-group";
+        container.innerHTML=`
+          <h4>${name}</h4>
+          <b>정책</b>
+          ${sliderTemplate(dongCode,"roof","옥상녹화",max.roof)}
+          ${sliderTemplate(dongCode,"eco","에코스쿨",max.eco)}
+          ${sliderTemplate(dongCode,"coolroof","쿨루프",max.coolroof)}
+          ${sliderTemplate(dongCode,"wall","벽면녹화",max.wall)}
+          ${sliderTemplate(dongCode,"coolpave","쿨페이브",max.coolpave)}
+          <b>자연요소</b>
+          ${sliderTemplate(dongCode,"trees","가로수",max.trees)}
+          ${sliderTemplate(dongCode,"parks","공원",max.parks)}
+          ${sliderTemplate(dongCode,"greens","녹지대",max.greens)}
+          ${sliderTemplate(dongCode,"protected","보호수",max.protected)}
+        `; panel.appendChild(container);
+      });
+    }
+
+    function sliderTemplate(dongCode,key,label,maxVal){
+      return `
+        <div class="slider-row">
+          <div class="slider-label">${label}</div>
+          <input type="range" id="${dongCode}_${key}" class="slider-input"
+            min="0" max="${maxVal}" value="0" step="1">
+          <div id="${dongCode}_${key}_label" class="slider-value">0</div>
+        </div>`;
+    }
+
+    function attachEvents(){
+      document.querySelectorAll(".slider-input").forEach(slider=>{
+        slider.addEventListener("input",e=>{
+          const [dongCode,key]=e.target.id.split("_"),value=Number(e.target.value);
+          document.getElementById(e.target.id+"_label").innerText=value;
+          if(["roof","eco","coolroof","wall","coolpave"].includes(key)) applyPolicy(dongCode,key,value);
+          else dongNature[dongCode][key]=value;
+          updateSummary(); updateUHI();
+        });
+      });
+    }
+
+    function applyPolicy(dongCode,policy,value){
+      initDongState(dongCode);
+      const dongBuildings=allBuildings.filter(f=>f.properties.adm_cd?.startsWith(dongCode));
+      const selectedIDs=dongBuildings.slice(0,value).map(getBuildingID);
+      dongPolicies[dongCode][policy]=new Set(selectedIDs);
+    }
+    function getBuildingID(f){return f.properties.UFID||f.properties.BD_MGT_SN||f.properties.index_right||f.id;}
+
+    function getBuildingColor(f){
+      const dongCode=f.properties.adm_cd?.substring(0,7); const id=getBuildingID(f);
+      const dongState=dongPolicies[dongCode]||{}; let colors=[];
+      Object.keys(policyColors).forEach(p=>{
+        if(dongState[p] && dongState[p].has && dongState[p].has(id)) colors.push(hexToRgba(policyColors[p]));
+      });
+      if(colors.length>0) return colors[0];
+      return [150,150,180,120];
+    }
+    function hexToRgba(hex){const bigint=parseInt(hex.slice(1),16);return[(bigint>>16)&255,(bigint>>8)&255,bigint&255,200];}
+
+    function buildLayers(){
+      const osmLayer=new deck.TileLayer({
+        id:"osm-tiles",data:"https://c.tile.openstreetmap.org/{z}/{x}/{y}.png",
+        renderSubLayers:props=>{const {west,south,east,north}=props.tile.bbox;
+          return new deck.BitmapLayer(props,{data:null,image:props.data,bounds:[west,south,east,north]});}
+      });
+      const buildingLayer=new deck.GeoJsonLayer({
+        id:"buildings",data:{type:"FeatureCollection",features:allBuildings},
+        extruded:true,pickable:true,getElevation:f=>Number(f.properties.HEIGHT)||10,
+        getFillColor:f=>getBuildingColor(f),
+        updateTriggers:{getFillColor:[dongPolicies]},
+        getTooltip:({object})=>object?`건물명:${object.properties.BLD_NM||"정보없음"}`:null
+      });
+      const dongLayer=new deck.GeoJsonLayer({
+        id:"dong",data:seoulDong,stroked:true,filled:false,getLineColor:[0,0,0,120],getLineWidth:1
+      });
+      deckgl.setProps({layers:[osmLayer,buildingLayer,dongLayer,...buildNatureIconLayers()]});
+    }
+
+    function buildNatureIconLayers(){
+      const layers=[]; Object.keys(naturePoints).forEach(type=>{
+        const features=[]; seoulDong.features.filter(f=>f.properties.adm_nm.includes("중구")).forEach(fd=>{
+          const dongCode=fd.properties.adm_cd.substring(0,7);
+          const limit=dongNature[dongCode]?.[type]||0;
+          const pts=naturePoints[type].filter(p=>p.properties.adm_cd?.startsWith(dongCode)).slice(0,Math.floor(limit));
+          features.push(...pts);
+        });
+        layers.push(new deck.IconLayer({
+          id:`nature-${type}`,data:features,
+          getIcon:d=>({url:natureIcons[type],width:128,height:128,anchorY:128}),
+          sizeScale:4,getSize:3,getPosition:f=>f.geometry.coordinates,
+          pickable:true,getTooltip:({object})=>object?`${type} 설치지점`:null
+        }));
+      }); return layers;
+    }
+
+    function updateSummary(){
+      let totals={roof:0,eco:0,coolroof:0,wall:0,coolpave:0};
+      Object.values(dongPolicies).forEach(d=>{
+        totals.roof+=d.roof.size; totals.eco+=d.eco.size; totals.coolroof+=d.coolroof.size;
+        totals.wall+=d.wall.size; totals.coolpave+=d.coolpave.size;
+      });
+      let totalTrees=0; Object.values(dongNature).forEach(d=> totalTrees+=d.trees);
+      document.getElementById("summaryText").innerText=
+        `옥상녹화 ${totals.roof} | 에코스쿨 ${totals.eco} | 쿨루프 ${totals.coolroof} | 벽면녹화 ${totals.wall} | 쿨페이브 ${totals.coolpave} | 가로수 ${totalTrees}`;
+    }
+
+    function updateUHI(){
+      dongImpacts={}; let totalReduction=0;
+      const targetDongs=seoulDong.features.filter(f=>f.properties.adm_nm.includes("중구"));
+      targetDongs.forEach(fd=>{
+        const dongCode=fd.properties.adm_cd.substring(0,7),name=fd.properties.adm_nm;
+        let reduction=0;const dPol=dongPolicies[dongCode]||{},dNat=dongNature[dongCode]||{};
+        reduction+=(dPol.roof?.size||0)*0.002+(dPol.eco?.size||0)*0.0005+(dPol.coolroof?.size||0)*0.0015+(dPol.wall?.size||0)*0.001+(dPol.coolpave?.size||0)*0.001;
+        reduction+=(dNat.trees||0)*0.0003+(dNat.parks||0)*0.002+(dNat.greens||0)*0.002+(dNat.protected||0)*0.001;
+        dongImpacts[dongCode]={name,reduction}; totalReduction+=reduction;
+      });
+      const avgReduction=totalReduction/targetDongs.length;
+      document.getElementById("uhiFill").style.width="100%";
+      document.getElementById("uhiFill").innerText=`-${avgReduction.toFixed(2)}℃`;
+      renderDongImpactTable(); buildLayers();
+    }
+
+    function renderDongImpactTable(){
+      const div=document.getElementById("dongImpactTable");
+      let html="<table><tr><th>행정동</th><th>기온 감소(℃)</th></tr>";
+      Object.values(dongImpacts).forEach(d=>{
+        html+=`<tr><td>${d.name}</td><td>-${d.reduction.toFixed(3)}</td></tr>`;
+      });
+      html+="</table>"; div.innerHTML=html;
+    }
+
+    function resetSimulation(){
+      document.querySelectorAll(".slider-input").forEach(sl=>{sl.value=0;document.getElementById(sl.id+"_label").innerText=0;});
+      dongPolicies={};dongNature={};updateSummary();updateUHI();
+    }
+    function randomScenario(){
+      document.querySelectorAll(".slider-input").forEach(sl=>{
+        const rand=Math.floor(Math.random()*sl.max);sl.value=rand;
+        document.getElementById(sl.id+"_label").innerText=rand;sl.dispatchEvent(new Event("input"));
+      });
+    }
+    init();
+  </script>
+</body>
+</html>
